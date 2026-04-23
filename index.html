@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Server time (SSE)</title>
+    <style>
+        * { box-sizing: border-box; }
+        body {
+            font-family: system-ui, sans-serif;
+            margin: 0;
+            min-height: 100vh;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            background: #0f1419;
+            color: #e6edf3;
+        }
+        h1 { font-size: 1rem; font-weight: 500; letter-spacing: 0.05em; color: #8b949e; margin: 0 0 1.5rem; }
+        .clock {
+            font-family: "SF Mono", "Consolas", "Liberation Mono", monospace;
+            font-size: clamp(2.5rem, 8vw, 4.5rem);
+            font-weight: 600;
+            font-variant-numeric: tabular-nums;
+            letter-spacing: 0.02em;
+            line-height: 1.1;
+        }
+        .date-line {
+            margin-top: 0.75rem;
+            font-size: 1.125rem;
+            color: #7d8590;
+            font-variant-numeric: tabular-nums;
+        }
+        .status { margin-top: 2rem; font-size: 0.85rem; color: #6e7681; }
+        .status.ok { color: #3fb950; }
+        .status.warn { color: #d29922; }
+        .status.bad { color: #f85149; }
+    </style>
+</head>
+<body>
+    <h1>Server time (SSE)</h1>
+    <div id="clock" class="clock" aria-live="polite" aria-atomic="true">—</div>
+    <div id="date" class="date-line"></div>
+    <p id="status" class="status">Connecting…</p>
+    <script>
+        const clockEl = document.getElementById('clock');
+        const dateEl = document.getElementById('date');
+        const statusEl = document.getElementById('status');
+
+        // If the SSE stream goes quiet, confirm with GET /health. Failure ⇒ process unreachable.
+        const STALE_MS = 5000;
+        const HEALTH_THROTTLE_MS = 2000;
+        const HEALTH_FETCH_MS = 5000;
+        const NO_FIRST_EVENT_MS = 15000;
+
+        const eventSource = new EventSource('/sse');
+        const pageStart = Date.now();
+        let lastDataAt = 0;
+        let lastHealthAttempt = 0;
+        let healthCheckInFlight = false;
+
+        function setGone(msg) {
+            statusEl.textContent = msg;
+            statusEl.classList.remove('ok', 'warn');
+            statusEl.classList.add('bad');
+        }
+
+        function setStreamStalled() {
+            statusEl.textContent = 'Health OK — no live stream (SSE stalled)';
+            statusEl.classList.remove('ok', 'bad');
+            statusEl.classList.add('warn');
+        }
+
+        async function probeHealth() {
+            if (lastDataAt === 0) {
+                return;
+            }
+            if (Date.now() - lastDataAt <= STALE_MS) {
+                return;
+            }
+            healthCheckInFlight = true;
+            const controller = new AbortController();
+            const t = setTimeout(() => controller.abort(), HEALTH_FETCH_MS);
+            try {
+                const r = await fetch('/health', {
+                    method: 'GET',
+                    cache: 'no-store',
+                    signal: controller.signal
+                });
+                if (Date.now() - lastDataAt <= STALE_MS) {
+                    return;
+                }
+                if (!r.ok) {
+                    setGone('Server gone (health check not OK)');
+                    return;
+                }
+                if (Date.now() - lastDataAt > STALE_MS) {
+                    setStreamStalled();
+                }
+            } catch {
+                if (Date.now() - lastDataAt <= STALE_MS) {
+                    return;
+                }
+                setGone('Server gone (health check failed)');
+            } finally {
+                clearTimeout(t);
+                healthCheckInFlight = false;
+            }
+        }
+
+        function tick() {
+            if (eventSource.readyState === EventSource.CLOSED) {
+                return;
+            }
+            const now = Date.now();
+            if (lastDataAt > 0) {
+                const stale = now - lastDataAt > STALE_MS;
+                if (
+                    stale
+                    && !healthCheckInFlight
+                    && now - lastHealthAttempt >= HEALTH_THROTTLE_MS
+                ) {
+                    lastHealthAttempt = now;
+                    void probeHealth();
+                }
+            } else if (now - pageStart > NO_FIRST_EVENT_MS) {
+                setGone('No first event from server (check it is running)');
+            }
+        }
+
+        setInterval(tick, 1000);
+
+        eventSource.onmessage = (event) => {
+            const line = (event.data || '').trim();
+            if (!line) {
+                return;
+            }
+            lastDataAt = Date.now();
+            statusEl.textContent = 'Live — time from server each second';
+            statusEl.classList.add('ok');
+            statusEl.classList.remove('warn', 'bad');
+            // Server sends: "2006-01-02 15:04:05" (date, space, time)
+            const space = line.indexOf(' ');
+            if (space > 0) {
+                dateEl.textContent = line.slice(0, space);
+                clockEl.textContent = line.slice(space + 1);
+            } else {
+                dateEl.textContent = '';
+                clockEl.textContent = line;
+            }
+        };
+
+        eventSource.onerror = () => {
+            if (eventSource.readyState === EventSource.CLOSED) {
+                statusEl.textContent = 'EventSource closed (no automatic retry)';
+                statusEl.classList.remove('ok', 'warn');
+                statusEl.classList.add('bad');
+            }
+        };
+    </script>
+</body>
+</html>
